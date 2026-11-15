@@ -21,21 +21,53 @@ describe('Vampify Framework Tests', () =>
 
 
 
+  test(`GET ${ROUTE_ENDPOINTS.HEALTH.ROOT} reports 503 when the database is unreachable`, async () =>
+  {
+    const fastify = e2e_suite.fastify;
+    const stockDB = fastify.db;
+
+    // The health route reads fastify.db at request time, so a failing stand-in takes effect.
+    fastify.db = { execute: async () => { throw new Error('connect ECONNREFUSED'); } } as any;
+
+    try
+    {
+      const response = await fastify.inject({ method: 'GET', url: ROUTE_ENDPOINTS.HEALTH.ROOT });
+
+      assert.strictEqual(response.statusCode, 503);
+      assert.strictEqual(response.json().status, 'unhealthy');
+      assert.strictEqual(response.json().db, 'unreachable');
+    }
+
+    finally
+    {
+      fastify.db = stockDB;
+    }
+  });
+
+
+
   test('Environment Variables', async () =>
   {
-    assert(e2e_suite.fastify.vampifyIsTestMode() === true);
-    assert(e2e_suite.fastify.vampifyIsDevMode() === false);
-    assert(e2e_suite.fastify.vampifyIsProdMode() === false);
-    assert(e2e_suite.fastify.getEnvs().DB_DEBUG === false);
-    assert(e2e_suite.fastify.getEnvs().DB_HOST === "localhost");
-    assert(e2e_suite.fastify.getEnvs().DB_LIMIT >= 0);
-    assert(e2e_suite.fastify.getEnvs().DB_NAME === "vampify_test");
-    assert(e2e_suite.fastify.getEnvs().DB_PASS === "0401");
-    assert(e2e_suite.fastify.getEnvs().DB_URL === "mysql://root:0401@localhost:3306/vampify_test");
-    assert(e2e_suite.fastify.getEnvs().DB_USER === "root");
-    assert(e2e_suite.fastify.getEnvs().JWT_EXPIRES === 60);
-    assert(e2e_suite.fastify.getEnvs().JWT_SECRET === "just_a_secret_key");
-    assert(e2e_suite.fastify.getEnvs().SERVER_PORT === 3000);
+    const envs = e2e_suite.fastify.getEnvs();
+
+    assert.strictEqual(e2e_suite.fastify.vampifyIsTestMode(), true);
+    assert.strictEqual(e2e_suite.fastify.vampifyIsDevMode(), false);
+    assert.strictEqual(e2e_suite.fastify.vampifyIsProdMode(), false);
+
+    // The values come from .env.test, coerced to the schema types.
+    for (const key of ['DB_URL', 'DB_HOST', 'DB_USER', 'DB_PASS', 'DB_NAME', 'JWT_SECRET'] as const)
+    {
+      assert.strictEqual(envs[key], process.env[key], `${key} should match .env.test`);
+    }
+
+    assert.strictEqual(envs.DB_LIMIT, Number(process.env.DB_LIMIT));
+    assert.strictEqual(envs.JWT_EXPIRES, Number(process.env.JWT_EXPIRES));
+    assert.strictEqual(envs.SERVER_PORT, Number(process.env.SERVER_PORT));
+    assert.strictEqual(envs.DB_DEBUG, false);
+    assert.strictEqual(envs.LOGGING, false);
+
+    // The e2e tests run against a dedicated test database.
+    assert.match(envs.DB_NAME, /test/, 'DB_NAME should be a test database');
   });
 
 });

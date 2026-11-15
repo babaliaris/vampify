@@ -104,6 +104,16 @@ export function vampifyCreateFootprint(req: FastifyRequest, device_id?: string):
 
 
 /**
+ * The device id a native client sends in the x-vampify-device-id header, if any.
+ */
+function vampifyGetDeviceId(req: FastifyRequest): string | undefined
+{
+  const device_id = req.headers[VAMPIFY_LITERALS.X_NATIVE_DEVICE_ID];
+  return typeof device_id === "string" ? device_id : undefined;
+}
+
+
+/**
  * Sign The Payload.
  * 
  * This function signs the payload. If device_id is
@@ -188,8 +198,7 @@ export async function vampifyAuthenticate(req: FastifyRequest, _res: FastifyRepl
     let payload: VampifyAuthPayload = await req.jwtVerify();
 
     // Verify Footprint
-    const device_id = req.headers[VAMPIFY_LITERALS.X_NATIVE_DEVICE_ID]; // Get the device ID it it exists.
-    if ( payload.foot_print !== vampifyCreateFootprint(req, typeof device_id === "string" ? device_id : undefined) )
+    if ( payload.foot_print !== vampifyCreateFootprint(req, vampifyGetDeviceId(req)) )
     {
       // A valid token used from another IP/browser: worth a warning, but it's a rejected request, not a server error.
       req.log.warn("vampifyAuthenticate() failed due to failure in digital footprint validation.");
@@ -401,8 +410,9 @@ const vampifyAuthenticationPlugin = fp(async (fastify: FastifyInstance) =>
   });
 
   // Request Decorator vampifyCreateFootprint().
+  // Uses the device id header like vampifyAuth does, so for native clients it matches the token's footprint.
   fastify.decorateRequest("vampifyCreateFootprint", function (this: FastifyRequest) {
-    return vampifyCreateFootprint(this);
+    return vampifyCreateFootprint(this, vampifyGetDeviceId(this));
   });
 
   // Reply Decorator vampifySignPayload().
@@ -487,9 +497,10 @@ declare module 'fastify' {
    /**
    * Create a Digital Footprint.
    * 
-   * This function gets the ip address and the user-agent
-   * of the request, and creates a digital footprint to 
-   * make it harder XSS hackers.
+   * This function gets the ip address (or the x-vampify-device-id
+   * header of native clients) and the user-agent of the request,
+   * and creates a digital footprint to make it harder XSS hackers.
+   * It is the same footprint vampifyAuth checks.
    * 
    * @returns The footprint hash that was created
    */

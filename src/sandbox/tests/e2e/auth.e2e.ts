@@ -4,10 +4,52 @@ import { vampifySetupE2E } from "@vampify/test";
 import {vampifyApp} from "../../app.js";
 import { ROUTE_ENDPOINTS } from '../../literals.js';
 import { VAMPIFY_LITERALS } from '@vampify/literals';
+import { FastifyPluginAsync } from 'fastify';
+
+
+const ROUTE_PAYLOAD         = '/test-auth/payload';
+const ROUTE_FOOTPRINT       = '/test-auth/footprint';
+const ROUTE_SERVICE_PAYLOAD = '/test-auth/service-payload';
+
+const mock_routes: FastifyPluginAsync = async (fastify) =>
+{
+    // Returns what vampifyAuth put in req.vampify_payload.
+    fastify.get(ROUTE_PAYLOAD, { preHandler: [fastify.vampifyAuth] }, async (req) => req.vampify_payload);
+
+    // Returns the request's footprint (the decorator, no auth).
+    fastify.get(ROUTE_FOOTPRINT, async (req) => ({ foot_print: req.vampifyCreateFootprint() }));
+
+    // Returns what vampifyServiceAuth put in req.vampify_payload.
+    fastify.get(ROUTE_SERVICE_PAYLOAD, { preHandler: [fastify.vampifyServiceAuth] }, async (req) => req.vampify_payload);
+};
+
+// The claims of a JWT, without verifying it.
+const claimsOf = (token: string) => JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+
 
 describe('Vampify Framework Tests', () => 
 {
-    const e2e_suite = vampifySetupE2E(vampifyApp);
+    const e2e_suite = vampifySetupE2E(vampifyApp, mock_routes);
+
+    const inject = (url: string, headers: Record<string, string> = {}) =>
+        e2e_suite.fastify.inject({ method: 'GET', url, headers });
+
+    // Browser login: returns the cookie.
+    const cookieLogin = async (headers: Record<string, string> = {}): Promise<string> =>
+    {
+        const header = (await inject(ROUTE_ENDPOINTS.CREDENTIALS.ROOT, headers)).headers['set-cookie'];
+        const cookie = Array.isArray(header) ? header[0] : header;
+        assert.ok(cookie, 'Login should return a set-cookie header');
+        return cookie.split(';')[0];
+    };
+
+    // Native login: returns the token.
+    const nativeLogin = async (device_id: string): Promise<string> =>
+    {
+        const res = await inject(ROUTE_ENDPOINTS.CREDENTIALS.ROOT, { [VAMPIFY_LITERALS.X_NATIVE_DEVICE_ID]: device_id });
+        assert.strictEqual(res.statusCode, 200);
+        return res.json().token;
+    };
 
 
     test('Should perform full Cookie + Footprint flow', async () =>
@@ -289,4 +331,101 @@ describe('Vampify Framework Tests', () =>
         assert.strictEqual(await e2e_suite.fastify.vampifyHashCompare("not-the-password", hash), false);
     });
 
+
+
+
+    test('vampifyAuth puts user_id, user_role and jwt_data in req.vampify_payload', async () =>
+    {
+        const device_id = 'payload-test-device';
+
+        const loginRes = await e2e_suite.fastify.inject(
+        {
+            method  : 'POST',
+            url     : ROUTE_ENDPOINTS.CREDENTIALS.FULL_PAYLOAD_OPTIONS,
+            payload : { body: {}, options: { device_id, expires: 60, jwt_data: { team: 'red', level: 3 } } }
+        });
+        assert.strictEqual(loginRes.statusCode, 200);
+
+        const res = await inject(ROUTE_PAYLOAD,
+        {
+            authorization: `Bearer ${loginRes.json().token}`,
+            [VAMPIFY_LITERALS.X_NATIVE_DEVICE_ID]: device_id
+        });
+
+        assert.strictEqual(res.statusCode, 200);
+        assert.strictEqual(res.json().user_id, '1');
+        assert.deepStrictEqual(res.json().data, { team: 'red', level: 3 });
+        assert.strictEqual(typeof res.json().foot_print, 'string');
+    });
+
+
+
+    test('An Authorization: Bearer header takes precedence over the cookie', async () =>
+    {
+        const device_id = 'precedence-test-device';
+        const token     = await nativeLogin(device_id);
+        const cookie    = await cookieLogin();
+
+        // A valid Bearer token wins over a garbage cookie.
+        const bearerWins = await inject(ROUTE_PAYLOAD,
+        {
+            authorization: `Bearer ${token}`,
+            [VAMPIFY_LITERALS.X_NATIVE_DEVICE_ID]: device_id,
+            cookie: `${VAMPIFY_LITERALS.PAYLOAD_COOKIE_NAME}=not-a-jwt`
+        });
+        assert.strictEqual(bearerWins.statusCode, 200);
+
+        // A garbage Bearer token is not rescued by a valid cookie.
+        const garbageBearer = await inject(ROUTE_PAYLOAD, { authorization: 'Bearer not-a-jwt', cookie });
+        assert.strictEqual(garbageBearer.statusCode, 401);
+
+        // A non-Bearer Authorization header is ignored, so the cookie is used.
+        const basicHeader = await inject(ROUTE_PAYLOAD, { authorization: 'Basic abc', cookie });
+        assert.strictEqual(basicHeader.statusCode, 200);
+    });
+
+
+
+    test('req.vampifyCreateFootprint() matches the footprint vampifyAuth checks, for browsers and native clients', async () =>
+    {
+        // Browser: the footprint comes from the IP + user-agent.
+        const browserHeaders = { 'user-agent': 'FootprintBrowser/1.0' };
+        const cookie         = await cookieLogin(browserHeaders);
+        const cookieToken    = cookie.slice(cookie.indexOf('=') + 1);
+
+        const browser = await inject(ROUTE_FOOTPRINT, browserHeaders);
+        assert.strictEqual(browser.json().foot_print, claimsOf(cookieToken).foot_print);
+
+        // Native: the footprint comes from the device id (header) + user-agent.
+        const device_id = 'footprint-test-device';
+        const token     = await nativeLogin(device_id);
+
+        const native = await inject(ROUTE_FOOTPRINT, { [VAMPIFY_LITERALS.X_NATIVE_DEVICE_ID]: device_id });
+        assert.strictEqual(native.json().foot_print, claimsOf(token).foot_print);
+        assert.notStrictEqual(native.json().foot_print, (await inject(ROUTE_FOOTPRINT)).json().foot_print);
+    });
+
+
+
+    test('vampifyServiceAuth with the right key sets the system payload', async () =>
+    {
+        const res = await inject(ROUTE_SERVICE_PAYLOAD, { [VAMPIFY_LITERALS.X_SERVICE_API_KEY]: process.env.LOG_SHIPPER_KEY ?? '' });
+
+        assert.strictEqual(res.statusCode, 200);
+        assert.deepStrictEqual(res.json(), { user_id: 'system-logger-service', foot_print: 'bypass', data: { is_system: true } });
+    });
+
+
+
+    test('vampifyServiceAuth rejects a key of a different length (before timingSafeEqual)', async () =>
+    {
+        const key = process.env.LOG_SHIPPER_KEY ?? '';
+        assert.ok(key.length > 0, '.env.test should set LOG_SHIPPER_KEY');
+
+        for (const wrong of [key + 'x', key.slice(0, -1), ''])
+        {
+            const res = await inject(ROUTE_SERVICE_PAYLOAD, { [VAMPIFY_LITERALS.X_SERVICE_API_KEY]: wrong });
+            assert.strictEqual(res.statusCode, 401, `key of length ${wrong.length} should be rejected`);
+        }
+    });
 });

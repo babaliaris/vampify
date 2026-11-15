@@ -72,6 +72,14 @@ const mock_routes: FastifyPluginAsync = async (fastify)=>
       throw new Error('Failed query', { cause: Object.assign(new Error('Cannot add or update a child row'), { code: 'ER_NO_REFERENCED_ROW_2', errno: 1452 }) });
     });
 
+    // Throws a driver error with the given code, wrapped in err.cause or bare.
+    fastify.get('/test-db-error/:code', async (req) => {
+      const { code } = req.params as { code: string };
+      const { wrapped } = req.query as { wrapped?: string };
+      const driverError = Object.assign(new Error(`driver error ${code}`), { code, errno: 1000 });
+      throw wrapped ? new Error('Failed query', { cause: driverError }) : driverError;
+    });
+
     // A database error with no mapping: a 500.
     fastify.get('/test-unknown-db-error', async () => {
       throw Object.assign(new Error('Something new went wrong'), { code: 'ER_SOMETHING_UNMAPPED', errno: 9999 });
@@ -229,5 +237,41 @@ describe('Vampify Framework Tests', () =>
 
     assert.strictEqual(response.statusCode, 418);
     assert.strictEqual(response.json().error, "I'm a Teapot");
+  });
+
+
+  test('every mapped MySQL error code gets its status, title and message, bare or wrapped in err.cause', async () =>
+  {
+    const expected: Record<string, [number, string, string]> =
+    {
+      ER_DUP_ENTRY             : [409, 'Conflict',    'This record already exists.'],
+      ER_NO_REFERENCED_ROW_2   : [400, 'Bad Request', 'Related record not found.'],
+      ER_NO_REFERENCED_ROW     : [400, 'Bad Request', 'Related record not found.'],
+      ER_DATA_TOO_LONG         : [400, 'Bad Request', 'Value is too long for the database field.'],
+      ER_WARN_DATA_OUT_OF_RANGE: [400, 'Bad Request', 'Numeric value is out of range.'],
+      ER_ROW_IS_REFERENCED_2   : [409, 'Conflict',    'This record is still referenced by other records.'],
+      ER_ROW_IS_REFERENCED     : [409, 'Conflict',    'This record is still referenced by other records.']
+    };
+
+    for (const [code, [status, title, message]] of Object.entries(expected))
+    {
+      for (const wrapped of [false, true])
+      {
+        const response = await e2e_suite.fastify.inject({ method: 'GET', url: `/test-db-error/${code}${wrapped ? '?wrapped=1' : ''}` });
+        const payload  = response.json();
+        const label    = `${code}${wrapped ? ' (wrapped)' : ''}`;
+
+        assert.strictEqual(response.statusCode, status, label);
+        assert.strictEqual(payload.error, title, label);
+        assert.strictEqual(payload.message, message, label);
+      }
+    }
+  });
+
+  test('a code that only looks like a lookup-table key (e.g. "constructor") is not mapped', async () =>
+  {
+    const response = await e2e_suite.fastify.inject({ method: 'GET', url: '/test-db-error/constructor' });
+
+    assert.strictEqual(response.statusCode, 500);
   });
 });

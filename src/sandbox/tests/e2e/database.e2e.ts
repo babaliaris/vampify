@@ -121,6 +121,18 @@ describe('Database Tests', () =>
   });
 
 
+  test('DATETIME values come back as strings (dateStrings), not Date objects', async () =>
+  {
+    await e2e_suite.runInTransaction(async (fastify) =>
+    {
+      const [rows]: any = await fastify.db.execute(sql`SELECT CAST('2026-01-02 03:04:05' AS DATETIME) AS at, CURDATE() AS today`);
+
+      assert.strictEqual(rows[0].at, '2026-01-02 03:04:05');
+      assert.match(rows[0].today, /^\d{4}-\d{2}-\d{2}$/);
+    });
+  });
+
+
   // ==========================================
   // vampifySetupE2E().runInTransaction() itself
   // ==========================================
