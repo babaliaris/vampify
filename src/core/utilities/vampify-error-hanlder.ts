@@ -1,5 +1,6 @@
 import { QueryError } from 'mysql2';
-import { VampifyInstance } from '../vampify-literals.js';
+import { STATUS_CODES } from 'node:http';
+import { VampifyInstance, VampifyStandardResponseErrors } from '../vampify-literals.js';
 import { VAMPIFY_ENV_LITERALS } from '../plugins/environment.js';
 
 import {
@@ -45,6 +46,37 @@ interface MySqlDriverError extends QueryError
 {
   sql?: string;
 }
+
+/**
+ * The `error` title of an error response, e.g. 404 -> "Not Found".
+ *
+ * Taken from VampifyStandardResponseErrors, so the body matches the response schema
+ * routes spread into their `response`. Error class names (e.g. "NotFoundError") would
+ * differ from it, and routes without a response schema would send them as they are.
+ */
+export function vampifyErrorTitle(status: number): string
+{
+  const schema = (VampifyStandardResponseErrors as Record<number, { properties: { error: { const: string } } } | undefined>)[status];
+  return schema?.properties.error.const ?? STATUS_CODES[status] ?? 'Error';
+}
+
+
+/**
+ * The MySQL errors turned into a client error reply. Any other database error is a 500.
+ */
+const DB_ERROR_REPLIES: Record<string, { status: 400 | 409, message: string }> =
+{
+  ER_DUP_ENTRY             : { status: 409, message: 'This record already exists.' },
+  ER_NO_REFERENCED_ROW_2   : { status: 400, message: 'Related record not found.' },
+  ER_NO_REFERENCED_ROW     : { status: 400, message: 'Related record not found.' },
+  ER_DATA_TOO_LONG         : { status: 400, message: 'Value is too long for the database field.' },
+  ER_WARN_DATA_OUT_OF_RANGE: { status: 400, message: 'Numeric value is out of range.' },
+
+  // Deleting/updating a parent row that other rows still reference.
+  ER_ROW_IS_REFERENCED_2   : { status: 409, message: 'This record is still referenced by other records.' },
+  ER_ROW_IS_REFERENCED     : { status: 409, message: 'This record is still referenced by other records.' }
+};
+
 
 function isDatabaseError(error: unknown): error is MySqlDriverError
 {
@@ -113,66 +145,23 @@ export function vampifyInitializeErrorHandling(fastify: VampifyInstance)
 
 
     // Handle Database Errors (MariaDB/MySQL)
-    if (isDatabaseError(dbError))
+    // Only the known codes become a client error. Any other database error falls through
+    // to the 500 below, which logs it once as an error (with its code & sql).
+    if (isDatabaseError(dbError) && Object.hasOwn(DB_ERROR_REPLIES, dbError.code))
     {
+      const dbReply = DB_ERROR_REPLIES[dbError.code];
+
       // Log a warning, to know that database errors are happening during production.
       request.log.warn({ dbCode: dbError.code, sql: dbError.sql }, 'Database Error Intercepted');
 
-      switch (dbError.code)
+      return reply.status(dbReply.status).send(
       {
-        case 'ER_DUP_ENTRY':
-          return reply.status(409).send(
-          {
-            statusCode: 409,
-            error     : 'Conflict',
-            message   : 'This record already exists.',
-            reqId     : request.id,
-            details   : isDebuggable ? error.message : ""
-          });
-
-        case 'ER_NO_REFERENCED_ROW_2':
-        case 'ER_NO_REFERENCED_ROW':
-          return reply.status(400).send(
-          {
-            statusCode: 400,
-            error     : 'Bad Request',
-            message   : 'Related record not found.',
-            reqId     : request.id,
-            details   : isDebuggable ? error.message : ""
-          });
-
-        case 'ER_DATA_TOO_LONG':
-          return reply.status(400).send(
-          {
-            statusCode: 400,
-            error     : 'Bad Request',
-            message   : 'Value is too long for the database field.',
-            reqId     : request.id,
-            details   : isDebuggable ? error.message : ""
-          });
-
-        case 'ER_WARN_DATA_OUT_OF_RANGE':
-          return reply.status(400).send(
-          {
-            statusCode: 400,
-            error     : 'Bad Request',
-            message   : 'Numeric value is out of range.',
-            reqId     : request.id,
-            details   : isDebuggable ? error.message : ""
-          });
-
-        // Deleting/updating a parent row that other rows still reference.
-        case 'ER_ROW_IS_REFERENCED_2':
-        case 'ER_ROW_IS_REFERENCED':
-          return reply.status(409).send(
-          {
-            statusCode: 409,
-            error     : 'Conflict',
-            message   : 'This record is still referenced by other records.',
-            reqId     : request.id,
-            details   : isDebuggable ? error.message : ""
-          });
-      }
+        statusCode: dbReply.status,
+        error     : vampifyErrorTitle(dbReply.status),
+        message   : dbReply.message,
+        reqId     : request.id,
+        details   : isDebuggable ? error.message : ""
+      });
     }
 
     // Handle Explicit HTTP Errors (e.g., throw fastify.httpErrors.notFound())
@@ -186,7 +175,7 @@ export function vampifyInitializeErrorHandling(fastify: VampifyInstance)
       return reply.status(error.statusCode).send(
       {
         statusCode: error.statusCode,
-        error     : error.name,
+        error     : vampifyErrorTitle(error.statusCode),
         message   : error.message,
         reqId     : request.id,
         details   : isDebuggable ? ((error as any).details || undefined) : undefined
@@ -199,10 +188,11 @@ export function vampifyInitializeErrorHandling(fastify: VampifyInstance)
     if (!vampifyIsErrorLogged(error)) request.log.error(error, `[INTERNAL SERVER ERROR]: ${error.message}`);
 
     // Return the error to the response.
-    return reply.status(error.statusCode || 500).send(
+    const status = error.statusCode || 500;
+    return reply.status(status).send(
     {
-      statusCode: error.statusCode || 500,
-      error     : 'Internal Server Error',
+      statusCode: status,
+      error     : vampifyErrorTitle(status),
       message   : isDebuggable ? error.message  : 'Internal Server Error',
       reqId     : request.id,
       stack     : isDebuggable ? error.stack    : {},

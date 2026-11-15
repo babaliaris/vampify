@@ -196,4 +196,97 @@ describe('Vampify Framework Tests', () =>
         assert.strictEqual(checkRes.payload, "Payload checked successfully!");
     });
 
+
+
+    test('An expired token is rejected with 401', async () =>
+    {
+        const mockDeviceId = 'expiry-test-device';
+
+        // Sign a token that expires in 1 second (expires is in seconds).
+        const loginRes = await e2e_suite.fastify.inject(
+        {
+            method  : 'POST',
+            url     : ROUTE_ENDPOINTS.CREDENTIALS.FULL_PAYLOAD_OPTIONS,
+            payload : { body: {}, options: { device_id: mockDeviceId, expires: 1, jwt_data: null } }
+        });
+        assert.strictEqual(loginRes.statusCode, 200);
+
+        const token   = loginRes.json().token;
+        const claims  = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+        assert.strictEqual(claims.exp - claims.iat, 1, 'expires is a number of seconds');
+
+        const check = () => e2e_suite.fastify.inject(
+        {
+            method  : 'GET',
+            url     : ROUTE_ENDPOINTS.CREDENTIALS.CHECK_PAYLOAD,
+            headers : { authorization: `Bearer ${token}`, [VAMPIFY_LITERALS.X_NATIVE_DEVICE_ID]: mockDeviceId }
+        });
+
+        assert.strictEqual((await check()).statusCode, 200, 'the token is valid right after signing');
+
+        // exp has a 1 second resolution: wait past the next full second boundary.
+        await new Promise((resolve) => setTimeout(resolve, 2100));
+
+        assert.strictEqual((await check()).statusCode, 401, 'the token is rejected once expired');
+    });
+
+
+
+    test('The browser cookie is HttpOnly, Secure, SameSite=None, Partitioned, Path=/ with Max-Age = JWT_EXPIRES', async () =>
+    {
+        const loginRes = await e2e_suite.fastify.inject({ method: 'GET', url: ROUTE_ENDPOINTS.CREDENTIALS.ROOT });
+
+        const header = loginRes.headers['set-cookie'];
+        const cookie = Array.isArray(header) ? header[0] : header;
+        assert.ok(cookie, 'Login should return a set-cookie header');
+
+        const attributes = cookie.split(';').map((part) => part.trim());
+
+        assert.ok(attributes[0].startsWith(`${VAMPIFY_LITERALS.PAYLOAD_COOKIE_NAME}=`));
+        for (const expected of ['HttpOnly', 'Secure', 'SameSite=None', 'Partitioned', 'Path=/', `Max-Age=${e2e_suite.fastify.getEnvs().JWT_EXPIRES}`])
+        {
+            assert.ok(attributes.includes(expected), `cookie should have ${expected}: ${cookie}`);
+        }
+
+        // The token is not in the body for browsers.
+        assert.strictEqual(loginRes.json().token, null);
+    });
+
+
+
+    test('A token with a tampered payload is rejected with 401', async () =>
+    {
+        const mockDeviceId = 'tamper-test-device';
+
+        const loginRes = await e2e_suite.fastify.inject(
+        {
+            method  : 'GET',
+            url     : ROUTE_ENDPOINTS.CREDENTIALS.ROOT,
+            headers : { [VAMPIFY_LITERALS.X_NATIVE_DEVICE_ID]: mockDeviceId }
+        });
+
+        // Swap user_id "1" for "2" and keep the original signature.
+        const [head, body, signature] = loginRes.json().token.split('.');
+        const claims    = JSON.parse(Buffer.from(body, 'base64url').toString());
+        const forged    = Buffer.from(JSON.stringify({ ...claims, user_id: '2' })).toString('base64url');
+
+        const checkRes = await e2e_suite.fastify.inject(
+        {
+            method  : 'GET',
+            url     : ROUTE_ENDPOINTS.CREDENTIALS.CHECK_PAYLOAD,
+            headers : { authorization: `Bearer ${head}.${forged}.${signature}`, [VAMPIFY_LITERALS.X_NATIVE_DEVICE_ID]: mockDeviceId }
+        });
+
+        assert.strictEqual(checkRes.statusCode, 401);
+    });
+
+
+
+    test('vampifyHashCompare() rejects a wrong password', async () =>
+    {
+        const hash = await e2e_suite.fastify.vampifyHashCreate("this-is-a-password");
+
+        assert.strictEqual(await e2e_suite.fastify.vampifyHashCompare("not-the-password", hash), false);
+    });
+
 });

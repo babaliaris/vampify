@@ -21,8 +21,11 @@ const STATUS_TO_REASON: Record<number, keyof typeof VAMPIFY_DEBUG_MSG.REASON> =
 
 
 
-function abortEndpoint(req: FastifyRequest, condition: any, status: number, debugMsg: string, payload?: any, runBeforeAbort?: ()=> Promise<void> | void ): any
+function abortEndpoint(req: FastifyRequest, condition: any, requestedStatus: number, debugMsg: string, payload?: any, runBeforeAbort?: ()=> Promise<void> | void ): any
 {
+    // A non-error status (e.g. 200) is a misuse: abort with a 500 (logged as an error) instead.
+    const status    = requestedStatus >= 400 && requestedStatus <= 599 ? requestedStatus : 500;
+
     // Make sure, that in production mode the debug msg IS NOT LEAKED!
     const reason    = STATUS_TO_REASON[status] || VAMPIFY_DEBUG_MSG.REASON.INTERNAL_SERVER_ERROR;
     const finalMsg  = req.server.vampifyIsProdMode() ? reason : debugMsg;
@@ -56,8 +59,9 @@ function abortEndpoint(req: FastifyRequest, condition: any, status: number, debu
         }, debugMsg);
       }
 
-      // Get the appropriate @fastify/sensible error based on the status code.
-      const error = req.server.httpErrors.getHttpError(status as any, finalMsg);
+      // Create the HTTP error for the status code. createError(), not getHttpError(): the latter
+      // throws a TypeError for codes it can't map (e.g. 418), while createError() handles every 4xx/5xx.
+      const error = req.server.httpErrors.createError(status, finalMsg);
 
       // Attach the payload to the final error object (details).
       (error as any).details = payload;

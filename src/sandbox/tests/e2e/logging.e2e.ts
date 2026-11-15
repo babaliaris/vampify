@@ -30,6 +30,8 @@ const ROUTE_THROW_4XX      = '/test-logging/throw-4xx';
 const ROUTE_SERVICE_NO_HEADER = '/test-logging/service-no-header';
 const ROUTE_SERVICE_WRONG_KEY = '/test-logging/service-wrong-key';
 const ROUTE_SERVICE_NO_ENV    = '/test-logging/service-no-env';
+const ROUTE_DB_KNOWN          = '/test-logging/db-known';
+const ROUTE_DB_UNKNOWN        = '/test-logging/db-unknown';
 
 // pino levels.
 const INFO  = 30;
@@ -69,6 +71,16 @@ const mock_routes: FastifyPluginAsync = async (fastify) =>
   {
     fastify.get(url, { preHandler: [fastify.vampifyServiceAuth] }, async () => ({ ok: true }));
   }
+
+  fastify.get(ROUTE_DB_KNOWN, async () =>
+  {
+    throw Object.assign(new Error("Duplicate entry 'a' for key 'b'"), { code: 'ER_DUP_ENTRY', errno: 1062, sql: 'INSERT ...' });
+  });
+
+  fastify.get(ROUTE_DB_UNKNOWN, async () =>
+  {
+    throw Object.assign(new Error('Something new went wrong'), { code: 'ER_SOMETHING_UNMAPPED', errno: 9999, sql: 'SELECT ...' });
+  });
 
   // vampifyAuth runs twice in the same request.
   fastify.get(ROUTE_TWICE, { preHandler: [fastify.vampifyAuth, fastify.vampifyAuth] }, async (req) =>
@@ -228,7 +240,7 @@ describe('Logging Tests', () =>
     await flush();
 
     assert.strictEqual(res.statusCode, 401);
-    assert.strictEqual(res.json().error, 'UnauthorizedError'); // same body as before the logging change
+    assert.strictEqual(res.json().error, 'Unauthorized');
 
     assert.deepStrictEqual(atLeast(ROUTE_AUTH_GUEST, WARN), [], 'no warn/error lines for a guest');
 
@@ -385,5 +397,34 @@ describe('Logging Tests', () =>
       process.env.LOG_SHIPPER_KEY = saved;
     }
   });
-});
 
+
+  test('A mapped database error (409) logs one warning, no error', async () =>
+  {
+    const res = await fastify.inject({ method: 'GET', url: ROUTE_DB_KNOWN });
+    await flush();
+
+    assert.strictEqual(res.statusCode, 409);
+    assert.deepStrictEqual(atLeast(ROUTE_DB_KNOWN, ERROR), []);
+
+    const warn = atLeast(ROUTE_DB_KNOWN, WARN);
+    assert.strictEqual(warn.length, 1, `expected 1 warn line, got: ${JSON.stringify(warn.map((l) => l.msg))}`);
+    assert.strictEqual(warn[0].msg, 'Database Error Intercepted');
+    assert.strictEqual(warn[0].dbCode, 'ER_DUP_ENTRY');
+  });
+
+
+  test('An unmapped database error logs one error (with its code), not a warning too', async () =>
+  {
+    const res = await fastify.inject({ method: 'GET', url: ROUTE_DB_UNKNOWN });
+    await flush();
+
+    assert.strictEqual(res.statusCode, 500);
+
+    const lines = atLeast(ROUTE_DB_UNKNOWN, WARN);
+    assert.strictEqual(lines.length, 1, `expected 1 line, got: ${JSON.stringify(lines.map((l) => l.msg))}`);
+    assert.strictEqual(lines[0].level, ERROR);
+    assert.match(lines[0].msg, /^\[INTERNAL SERVER ERROR\]/);
+    assert.strictEqual(lines[0].err?.code, 'ER_SOMETHING_UNMAPPED');
+  });
+});

@@ -5,7 +5,7 @@ import { vampifySetupE2E } from "@vampify/test";
 import {vampifyApp} from "@/sandbox/app.js";
 import { FastifyPluginAsync } from 'fastify';
 
-import { eq, Table} from 'drizzle-orm';
+import { eq, sql, Table } from 'drizzle-orm';
 import * as schema from "../../db/schema.js";
 import {usersTable} from "../../db/schema.js";
 
@@ -118,6 +118,52 @@ describe('Database Tests', () =>
       assert.strictEqual(body.verification_hash, "hash");
       assert.strictEqual(body.is_verified, true);
     });
+  });
+
+
+  // ==========================================
+  // vampifySetupE2E().runInTransaction() itself
+  // ==========================================
+
+  const fkChecks = async (db: VampifyInstance['db']): Promise<number> =>
+  {
+    const [rows]: any = await db.execute(sql`SELECT @@SESSION.foreign_key_checks AS fk`);
+    return Number(rows[0].fk);
+  };
+
+
+  test('runInTransaction(fk_check=false) disables foreign key checks inside the test', async () =>
+  {
+    await e2e_suite.runInTransaction(async (fastify) =>
+    {
+      assert.strictEqual(await fkChecks(fastify.db), 0);
+    }, false);
+  });
+
+
+  test('runInTransaction() rethrows a failing test body and restores the stock fastify.db', async () =>
+  {
+    const stock = e2e_suite.fastify.db;
+
+    await assert.rejects(
+      e2e_suite.runInTransaction(async () => { throw new Error('test body failed'); }),
+      /test body failed/
+    );
+
+    assert.strictEqual(e2e_suite.fastify.db, stock);
+  });
+
+
+  test('A failing runInTransaction(fk_check=false) does not leave foreign key checks off on the pooled connection', async () =>
+  {
+    await assert.rejects(
+      e2e_suite.runInTransaction(async () => { throw new Error('test body failed'); }, false),
+      /test body failed/
+    );
+
+    // SET FOREIGN_KEY_CHECKS is a session variable: a rollback does not undo it,
+    // and the connection goes back to the pool (and is handed out again right away).
+    assert.strictEqual(await fkChecks(e2e_suite.fastify.db), 1);
   });
 
 });

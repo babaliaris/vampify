@@ -29,7 +29,7 @@ export type VampifyTxInstance<
   * This function is decorated to the fastify instance and is being used by the user to wrap
   * his DB operations inside a transaction and retry loop in case of a DEADLOCK.
   */
-async function runInTransactionRetry<T, TSchema extends Record<string, unknown> = Record<string, any>>(
+export async function runInTransactionRetry<T, TSchema extends Record<string, unknown> = Record<string, any>>(
   req        : FastifyRequest,
   db         : MySql2Database<any>,
   callback   : (tx: MySqlTransaction<any, any, TSchema, any>) => Promise<T>,

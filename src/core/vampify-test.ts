@@ -141,9 +141,18 @@ export function vampifySetupE2E(vampifyApp: any, mock_routes?: FastifyPluginAsyn
 
           fastify.db  = tx; // The "Hot Swap".
 
-          if (!fk_check) await tx.execute(sql`SET FOREIGN_KEY_CHECKS = 0;`)
-          await testBody(fastify);
-          if (!fk_check) await tx.execute(sql`SET FOREIGN_KEY_CHECKS = 1;`)
+          // FOREIGN_KEY_CHECKS is a session variable: the rollback does not undo it, and the
+          // connection goes back to the pool. Re-enable it even when the test body throws,
+          // otherwise later tests that get this connection silently skip FK checks.
+          if (!fk_check) await tx.execute(sql`SET FOREIGN_KEY_CHECKS = 0;`);
+          try
+          {
+            await testBody(fastify);
+          }
+          finally
+          {
+            if (!fk_check) await tx.execute(sql`SET FOREIGN_KEY_CHECKS = 1;`);
+          }
 
           // Force the transaction to rollback if testBody() does not throw an error.
           throw Error("VampifyCleanRollback");
