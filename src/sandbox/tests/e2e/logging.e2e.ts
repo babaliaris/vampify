@@ -20,6 +20,19 @@ const ROUTE_SERVICE   = '/test-logging/service-route';
 const ROUTE_GUEST     = '/test-logging/guest-route';
 const ROUTE_TWICE     = '/test-logging/double-auth-route';
 
+// Rejections: each test hits its own url, because linesOf() finds a request by its url.
+const ROUTE_AUTH_GUEST     = '/test-logging/auth-guest';
+const ROUTE_AUTH_INVALID   = '/test-logging/auth-invalid';
+const ROUTE_AUTH_FOOTPRINT = '/test-logging/auth-footprint';
+const ROUTE_ABORT_4XX      = '/test-logging/abort-4xx';
+const ROUTE_ABORT_5XX      = '/test-logging/abort-5xx';
+const ROUTE_THROW_4XX      = '/test-logging/throw-4xx';
+
+// pino levels.
+const INFO  = 30;
+const WARN  = 40;
+const ERROR = 50;
+
 const mock_routes: FastifyPluginAsync = async (fastify) =>
 {
   fastify.get(ROUTE_LOGGED_IN, { preHandler: [fastify.vampifyAuth] }, async (req) =>
@@ -39,6 +52,15 @@ const mock_routes: FastifyPluginAsync = async (fastify) =>
     req.log.info('route log line');
     return { ok: true };
   });
+
+  for (const url of [ROUTE_AUTH_GUEST, ROUTE_AUTH_INVALID, ROUTE_AUTH_FOOTPRINT])
+  {
+    fastify.get(url, { preHandler: [fastify.vampifyAuth] }, async () => ({ ok: true }));
+  }
+
+  fastify.get(ROUTE_ABORT_4XX, async (req) => req.vampifyAbort(false, 404, 'abort 4xx test', { id: 1 }));
+  fastify.get(ROUTE_ABORT_5XX, async (req) => req.vampifyAbort(false, 503, 'abort 5xx test', { id: 2 }));
+  fastify.get(ROUTE_THROW_4XX, async () => { throw fastify.httpErrors.notFound('plain 4xx test'); });
 
   // vampifyAuth runs twice in the same request.
   fastify.get(ROUTE_TWICE, { preHandler: [fastify.vampifyAuth, fastify.vampifyAuth] }, async (req) =>
@@ -181,4 +203,111 @@ describe('Logging Tests', () =>
       assert.strictEqual(occurrences, 1, `vampify_user_id should appear once in: ${line.__raw}`);
     }
   });
+
+
+  // ==========================================
+  // Rejections: log level & no duplicate logs
+  // ==========================================
+
+  // The log lines of a request at or above a level, without Fastify's own request/response lines.
+  const atLeast = (url: string, level: number) =>
+    linesOf(url).filter((l) => l.level >= level && l.msg !== 'incoming request' && l.msg !== 'request completed');
+
+
+  test('A guest (no cookie) rejected by vampifyAuth logs one info line, no warning or error', async () =>
+  {
+    const res = await fastify.inject({ method: 'GET', url: ROUTE_AUTH_GUEST });
+    await flush();
+
+    assert.strictEqual(res.statusCode, 401);
+    assert.strictEqual(res.json().error, 'UnauthorizedError'); // same body as before the logging change
+
+    assert.deepStrictEqual(atLeast(ROUTE_AUTH_GUEST, WARN), [], 'no warn/error lines for a guest');
+
+    const info = atLeast(ROUTE_AUTH_GUEST, INFO);
+    assert.strictEqual(info.length, 1, `expected 1 info line, got: ${JSON.stringify(info.map((l) => l.msg))}`);
+    assert.match(info[0].msg, /No Authorization was found in request\.cookies/);
+  });
+
+
+  test('An invalid token logs one warning, no error', async () =>
+  {
+    const res = await fastify.inject(
+    {
+      method : 'GET',
+      url    : ROUTE_AUTH_INVALID,
+      headers: { cookie: `${VAMPIFY_LITERALS.PAYLOAD_COOKIE_NAME}=not-a-jwt` }
+    });
+    await flush();
+
+    assert.strictEqual(res.statusCode, 401);
+    assert.deepStrictEqual(atLeast(ROUTE_AUTH_INVALID, ERROR), []);
+
+    const warn = atLeast(ROUTE_AUTH_INVALID, WARN);
+    assert.strictEqual(warn.length, 1, `expected 1 warn line, got: ${JSON.stringify(warn.map((l) => l.msg))}`);
+    assert.match(warn[0].msg, /^vampifyAuthenticate\(\) failed/);
+  });
+
+
+  test('A footprint mismatch logs one warning, no error', async () =>
+  {
+    const res = await fastify.inject(
+    {
+      method : 'GET',
+      url    : ROUTE_AUTH_FOOTPRINT,
+      headers: { cookie: await login(), 'user-agent': 'another-browser' }
+    });
+    await flush();
+
+    assert.strictEqual(res.statusCode, 401);
+    assert.deepStrictEqual(atLeast(ROUTE_AUTH_FOOTPRINT, ERROR), []);
+
+    const warn = atLeast(ROUTE_AUTH_FOOTPRINT, WARN);
+    assert.strictEqual(warn.length, 1, `expected 1 warn line, got: ${JSON.stringify(warn.map((l) => l.msg))}`);
+    assert.match(warn[0].msg, /footprint/);
+  });
+
+
+  test('A vampifyAbort() 4xx logs one warning (with its payload), not a second line from the error handler', async () =>
+  {
+    const res = await fastify.inject({ method: 'GET', url: ROUTE_ABORT_4XX });
+    await flush();
+
+    assert.strictEqual(res.statusCode, 404);
+    assert.deepStrictEqual(atLeast(ROUTE_ABORT_4XX, ERROR), []);
+
+    const warn = atLeast(ROUTE_ABORT_4XX, WARN);
+    assert.strictEqual(warn.length, 1, `expected 1 warn line, got: ${JSON.stringify(warn.map((l) => l.msg))}`);
+    assert.strictEqual(warn[0].msg, 'abort 4xx test');
+    assert.deepStrictEqual(warn[0].payload, { id: 1 });
+  });
+
+
+  test('A vampifyAbort() 5xx logs one error, not a second one from the error handler', async () =>
+  {
+    const res = await fastify.inject({ method: 'GET', url: ROUTE_ABORT_5XX });
+    await flush();
+
+    assert.strictEqual(res.statusCode, 503);
+
+    const errors = atLeast(ROUTE_ABORT_5XX, WARN);
+    assert.strictEqual(errors.length, 1, `expected 1 line, got: ${JSON.stringify(errors.map((l) => l.msg))}`);
+    assert.strictEqual(errors[0].level, ERROR);
+    assert.strictEqual(errors[0].msg, 'abort 5xx test');
+  });
+
+
+  test('A thrown 4xx (not vampifyAbort) is logged once by the error handler, as a warning', async () =>
+  {
+    const res = await fastify.inject({ method: 'GET', url: ROUTE_THROW_4XX });
+    await flush();
+
+    assert.strictEqual(res.statusCode, 404);
+    assert.deepStrictEqual(atLeast(ROUTE_THROW_4XX, ERROR), []);
+
+    const warn = atLeast(ROUTE_THROW_4XX, WARN);
+    assert.strictEqual(warn.length, 1, `expected 1 warn line, got: ${JSON.stringify(warn.map((l) => l.msg))}`);
+    assert.strictEqual(warn[0].msg, '[HTTP ERROR]: plain 4xx test');
+  });
 });
+

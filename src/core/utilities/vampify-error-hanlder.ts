@@ -9,6 +9,34 @@ import {
   }
   from 'fastify';
 
+// Property set on an error whose rejection was already logged (with its message & debug data)
+// before it was thrown, so the global error handler doesn't log it a second time.
+const VAMPIFY_LOGGED_KEY = "vampify_logged";
+
+
+/**
+ * Marks an error as already logged, so the global error handler sends the reply without logging it again.
+ * Use it when you log a rejection yourself (with the precise reason & data) and then throw the HTTP error.
+ *
+ * @param error The error to throw.
+ * @returns The same error, for `throw vampifyMarkErrorLogged(err)`.
+ */
+export function vampifyMarkErrorLogged<T extends object>(error: T): T
+{
+  (error as any)[VAMPIFY_LOGGED_KEY] = true;
+  return error;
+}
+
+
+/**
+ * True if the error was marked with vampifyMarkErrorLogged().
+ */
+export function vampifyIsErrorLogged(error: unknown): boolean
+{
+  return !!error && typeof error === "object" && (error as any)[VAMPIFY_LOGGED_KEY] === true;
+}
+
+
 /**
  * Extend the base QueryError to include the optional SQL string
  * that the driver attaches at runtime.
@@ -149,9 +177,11 @@ export function vampifyInitializeErrorHandling(fastify: VampifyInstance)
 
     // Handle Explicit HTTP Errors (e.g., throw fastify.httpErrors.notFound())
     // These already have a statusCode attached from @fastify/sensible.
+    // A 4xx is a rejected request, not a server failure, so it's logged as a warning (once:
+    // vampifyAbort() and vampifyAuth already log their rejections with the reason, and mark them).
     if (error.statusCode && error.statusCode < 500)
     {
-      request.log.error(error, `[HTTP ERROR]: ${error.message}`);
+      if (!vampifyIsErrorLogged(error)) request.log.warn(error, `[HTTP ERROR]: ${error.message}`);
 
       return reply.status(error.statusCode).send(
       {
@@ -165,8 +195,8 @@ export function vampifyInitializeErrorHandling(fastify: VampifyInstance)
 
     // Unhandled Exceptions (500 Internel Server Errors)
 
-    // Log the error.
-    request.log.error(error, `[INTERNAL SERVER ERROR]: ${error.message}`);
+    // Log the error (unless it was already logged, e.g. by vampifyAbort() with a 5xx status).
+    if (!vampifyIsErrorLogged(error)) request.log.error(error, `[INTERNAL SERVER ERROR]: ${error.message}`);
 
     // Return the error to the response.
     return reply.status(error.statusCode || 500).send(

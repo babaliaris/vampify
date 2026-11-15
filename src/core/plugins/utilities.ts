@@ -1,6 +1,7 @@
 import fp from "fastify-plugin";
 import { VAMPIFY_DEBUG_MSG } from "../vampify-literals.js";
 import { FastifyInstance, FastifyRequest } from "fastify";
+import { vampifyMarkErrorLogged } from "../utilities/vampify-error-hanlder.js";
 
 
 
@@ -61,7 +62,8 @@ function abortEndpoint(req: FastifyRequest, condition: any, status: number, debu
       // Attach the payload to the final error object (details).
       (error as any).details = payload;
 
-      throw error;
+      // Already logged above (with the debug message & payload): the error handler must not log it again.
+      throw vampifyMarkErrorLogged(error);
     };
 
     // If a custom callback is provided, check if it's asynchronous

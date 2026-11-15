@@ -2,6 +2,7 @@ import fp from "fastify-plugin";
 import fastifyJwt from "@fastify/jwt";
 import fastifyCookie from "@fastify/cookie";
 import { VAMPIFY_LITERALS } from "../vampify-literals.js";
+import { vampifyMarkErrorLogged, vampifyIsErrorLogged } from "../utilities/vampify-error-hanlder.js";
 import { FastifyInstance, FastifyRequest, FastifyReply, FastifyBaseLogger } from "fastify";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { Logger } from "pino";
@@ -161,7 +162,7 @@ export async function vampifySignPayload<Tbody = any, Tjwt = any>(
  * @param rep The FastifyReply object.
  * @returns An http reply
  */
-export async function vampifyAuthenticate(req: FastifyRequest, res: FastifyReply): Promise<void>
+export async function vampifyAuthenticate(req: FastifyRequest, _res: FastifyReply): Promise<void>
 {
   const fastify: FastifyInstance = req.server;
 
@@ -175,9 +176,12 @@ export async function vampifyAuthenticate(req: FastifyRequest, res: FastifyReply
     const device_id = req.headers[VAMPIFY_LITERALS.X_NATIVE_DEVICE_ID]; // Get the device ID it it exists.
     if ( payload.foot_print !== vampifyCreateFootprint(req, typeof device_id === "string" ? device_id : undefined) )
     {
-      req.log.error("vampifyAuthenticate() failed due to failure in digital footprint validation.");
+      // A valid token used from another IP/browser: worth a warning, but it's a rejected request, not a server error.
+      req.log.warn("vampifyAuthenticate() failed due to failure in digital footprint validation.");
 
-      return res.unauthorized(fastify.vampifyIsDevMode() ? "Footprint verification failed" : "Unauthorized");
+      // Thrown (not res.unauthorized()) so it can be marked as logged: the error handler sends the same 401
+      // reply without logging it a second time.
+      throw vampifyMarkErrorLogged(fastify.httpErrors.unauthorized(fastify.vampifyIsDevMode() ? "Footprint verification failed" : "Unauthorized"));
     }
 
     //Assign the payload to the request object.
@@ -199,9 +203,25 @@ export async function vampifyAuthenticate(req: FastifyRequest, res: FastifyReply
   // Authentication failed due to JWT verification.
   catch (err)
   {
-    req.log.error(`vampifyAuthenticate() failed: ${err instanceof Error ? err.message : 'JTW verification failed.'}`);
+    // The footprint rejection above is thrown inside this try and is already logged & marked: rethrow it as it is.
+    if (vampifyIsErrorLogged(err)) throw err;
 
-    return res.unauthorized(fastify.vampifyIsDevMode() ? "JTW Payload verification failed or expired" : "Unauthorized");
+    const reason = `vampifyAuthenticate() failed: ${err instanceof Error ? err.message : 'JTW verification failed.'}`;
+    const code   = (err as any)?.code;
+
+    // No token at all is normal traffic (a guest, e.g. the frontend checking for a session): info.
+    // An expired, malformed or badly signed token is a warning.
+    if (code === "FST_JWT_NO_AUTHORIZATION_IN_COOKIE" || code === "FST_JWT_NO_AUTHORIZATION_IN_HEADER")
+    {
+      req.log.info(reason);
+    }
+
+    else
+    {
+      req.log.warn(reason);
+    }
+
+    throw vampifyMarkErrorLogged(fastify.httpErrors.unauthorized(fastify.vampifyIsDevMode() ? "JTW Payload verification failed or expired" : "Unauthorized"));
   }
 }
 
