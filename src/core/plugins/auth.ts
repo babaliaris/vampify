@@ -230,10 +230,20 @@ export async function vampifyAuthenticate(req: FastifyRequest, _res: FastifyRepl
  * Guard for background service scripts using a static API Key.
  * Bypasses JWT and Footprint validation entirely.
  */
-export async function vampifyServiceAuthenticator(req: FastifyRequest, res: FastifyReply): Promise<void>
+export async function vampifyServiceAuthenticator(req: FastifyRequest, _res: FastifyReply): Promise<void>
 {
   // Get the server instance.
   const fastify = req.server;
+
+  // Every rejection below logs ONE line with the reason, then throws an error marked as logged,
+  // so the error handler sends the reply without logging it a second time.
+  const reject = (status: 401 | 500, debug_msg: string, prod_msg: string, err?: unknown): never =>
+  {
+    if (status >= 500) req.log.error(err ?? {}, debug_msg);
+    else               req.log.warn(err ?? {}, debug_msg);
+
+    throw vampifyMarkErrorLogged(fastify.httpErrors.getHttpError(status, fastify.vampifyIsProdMode() ? prod_msg : debug_msg));
+  };
 
   // Extract key from 'X-Service-API-Key' header
   const apiKey = req.headers[VAMPIFY_LITERALS.X_SERVICE_API_KEY];
@@ -241,37 +251,27 @@ export async function vampifyServiceAuthenticator(req: FastifyRequest, res: Fast
   // Check if the key exists and its a string.
   if (typeof apiKey !== "string")
   {
-    const debug_msg = `Missing ${VAMPIFY_LITERALS.X_SERVICE_API_KEY}`;
-    const rep_msg   = fastify.vampifyIsProdMode()
-      ? `Unauthorized`
-      : debug_msg;
-
-    req.log.warn(debug_msg);
-    return res.unauthorized(rep_msg);
+    return reject(401, `Missing ${VAMPIFY_LITERALS.X_SERVICE_API_KEY}`, `Unauthorized`);
   }
 
-  // Get and check the required key.
+  // Get and check the required key (a server misconfiguration, so it stays an error).
   const expectedKey = process.env.LOG_SHIPPER_KEY;
   if (!expectedKey)
   {
-    const debug_msg = `Missing ${VAMPIFY_LITERALS.X_SERVICE_API_KEY}`;
-    const rep_msg   = fastify.vampifyIsProdMode()
-      ? `Server Configuration Error`
-      : debug_msg;
-
-    req.log.error(debug_msg);
-    return res.internalServerError(rep_msg);
+    return reject(500, `LOG_SHIPPER_KEY is not set on the server, so ${VAMPIFY_LITERALS.X_SERVICE_API_KEY} can't be checked`, `Server Configuration Error`);
   }
 
   // Try to check the api key hash with the expected one
   // that lives in the environment variables.
   try
   {
+    const invalid_msg = `Invalid API Key (${VAMPIFY_LITERALS.X_SERVICE_API_KEY})`;
+
     // timingSafeEqual requires buffers of equal length to prevent timing attacks.
     // If the lengths don't match, we fail early to prevent buffer errors.
     if (apiKey.length !== expectedKey.length)
     {
-      return res.unauthorized(`Invalid API Key (${VAMPIFY_LITERALS.X_SERVICE_API_KEY})`);
+      return reject(401, invalid_msg, invalid_msg);
     }
 
     // Constant-time comparison to prevent timing attacks
@@ -282,7 +282,7 @@ export async function vampifyServiceAuthenticator(req: FastifyRequest, res: Fast
 
     if (!isMatch)
     {
-      return res.unauthorized(`Invalid API Key (${VAMPIFY_LITERALS.X_SERVICE_API_KEY})`);
+      return reject(401, invalid_msg, invalid_msg);
     }
 
     // Auth succeeded! Attach a dummy system payload to keep TS happy if needed
@@ -300,14 +300,10 @@ export async function vampifyServiceAuthenticator(req: FastifyRequest, res: Fast
   // Something went wrong.
   catch (err)
   {
-    const debug_msg = `Unauthorized access to ${VAMPIFY_LITERALS.X_SERVICE_API_KEY}`;
-    const rep_msg   = fastify.vampifyIsProdMode()
-      ? `Unauthorized`
-      : debug_msg;
+    // The rejections above are thrown inside this try and are already logged & marked: rethrow them as they are.
+    if (vampifyIsErrorLogged(err)) throw err;
 
-    req.log.warn(err, debug_msg);
-
-    return res.unauthorized(rep_msg);
+    return reject(401, `Unauthorized access to ${VAMPIFY_LITERALS.X_SERVICE_API_KEY}`, `Unauthorized`, err);
   }
 }
 

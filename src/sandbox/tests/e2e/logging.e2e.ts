@@ -27,6 +27,9 @@ const ROUTE_AUTH_FOOTPRINT = '/test-logging/auth-footprint';
 const ROUTE_ABORT_4XX      = '/test-logging/abort-4xx';
 const ROUTE_ABORT_5XX      = '/test-logging/abort-5xx';
 const ROUTE_THROW_4XX      = '/test-logging/throw-4xx';
+const ROUTE_SERVICE_NO_HEADER = '/test-logging/service-no-header';
+const ROUTE_SERVICE_WRONG_KEY = '/test-logging/service-wrong-key';
+const ROUTE_SERVICE_NO_ENV    = '/test-logging/service-no-env';
 
 // pino levels.
 const INFO  = 30;
@@ -61,6 +64,11 @@ const mock_routes: FastifyPluginAsync = async (fastify) =>
   fastify.get(ROUTE_ABORT_4XX, async (req) => req.vampifyAbort(false, 404, 'abort 4xx test', { id: 1 }));
   fastify.get(ROUTE_ABORT_5XX, async (req) => req.vampifyAbort(false, 503, 'abort 5xx test', { id: 2 }));
   fastify.get(ROUTE_THROW_4XX, async () => { throw fastify.httpErrors.notFound('plain 4xx test'); });
+
+  for (const url of [ROUTE_SERVICE_NO_HEADER, ROUTE_SERVICE_WRONG_KEY, ROUTE_SERVICE_NO_ENV])
+  {
+    fastify.get(url, { preHandler: [fastify.vampifyServiceAuth] }, async () => ({ ok: true }));
+  }
 
   // vampifyAuth runs twice in the same request.
   fastify.get(ROUTE_TWICE, { preHandler: [fastify.vampifyAuth, fastify.vampifyAuth] }, async (req) =>
@@ -308,6 +316,74 @@ describe('Logging Tests', () =>
     const warn = atLeast(ROUTE_THROW_4XX, WARN);
     assert.strictEqual(warn.length, 1, `expected 1 warn line, got: ${JSON.stringify(warn.map((l) => l.msg))}`);
     assert.strictEqual(warn[0].msg, '[HTTP ERROR]: plain 4xx test');
+  });
+
+
+  test('vampifyServiceAuth without the key header logs one warning, no error', async () =>
+  {
+    const res = await fastify.inject({ method: 'GET', url: ROUTE_SERVICE_NO_HEADER });
+    await flush();
+
+    assert.strictEqual(res.statusCode, 401);
+    assert.deepStrictEqual(atLeast(ROUTE_SERVICE_NO_HEADER, ERROR), []);
+
+    const warn = atLeast(ROUTE_SERVICE_NO_HEADER, WARN);
+    assert.strictEqual(warn.length, 1, `expected 1 warn line, got: ${JSON.stringify(warn.map((l) => l.msg))}`);
+    assert.match(warn[0].msg, /^Missing /);
+  });
+
+
+  test('vampifyServiceAuth with a wrong key logs one warning, no error', async () =>
+  {
+    const expected = process.env.LOG_SHIPPER_KEY ?? '';
+
+    // Same length (the timingSafeEqual path) but a different value.
+    const wrong = expected.length > 0 ? (expected[0] === 'x' ? 'y' : 'x') + expected.slice(1) : 'wrong';
+
+    const res = await fastify.inject(
+    {
+      method : 'GET',
+      url    : ROUTE_SERVICE_WRONG_KEY,
+      headers: { [VAMPIFY_LITERALS.X_SERVICE_API_KEY]: wrong }
+    });
+    await flush();
+
+    assert.strictEqual(res.statusCode, 401);
+    assert.deepStrictEqual(atLeast(ROUTE_SERVICE_WRONG_KEY, ERROR), []);
+
+    const warn = atLeast(ROUTE_SERVICE_WRONG_KEY, WARN);
+    assert.strictEqual(warn.length, 1, `expected 1 warn line, got: ${JSON.stringify(warn.map((l) => l.msg))}`);
+    assert.match(warn[0].msg, /^Invalid API Key/);
+  });
+
+
+  test('vampifyServiceAuth without LOG_SHIPPER_KEY on the server logs one error', async () =>
+  {
+    const saved = process.env.LOG_SHIPPER_KEY;
+    delete process.env.LOG_SHIPPER_KEY;
+
+    try
+    {
+      const res = await fastify.inject(
+      {
+        method : 'GET',
+        url    : ROUTE_SERVICE_NO_ENV,
+        headers: { [VAMPIFY_LITERALS.X_SERVICE_API_KEY]: 'any-key' }
+      });
+      await flush();
+
+      assert.strictEqual(res.statusCode, 500);
+
+      const lines = atLeast(ROUTE_SERVICE_NO_ENV, WARN);
+      assert.strictEqual(lines.length, 1, `expected 1 line, got: ${JSON.stringify(lines.map((l) => l.msg))}`);
+      assert.strictEqual(lines[0].level, ERROR);
+      assert.match(lines[0].msg, /LOG_SHIPPER_KEY is not set/);
+    }
+
+    finally
+    {
+      process.env.LOG_SHIPPER_KEY = saved;
+    }
   });
 });
 
