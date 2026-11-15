@@ -42,13 +42,28 @@ export type VampifyAuthSignOptionsType<Tjwt> =
 
 
 /**
- * 
+ * bcrypt cost factor.
+ *
+ * 12 in development and production. In test mode (NODE_ENV=test) it drops to 4,
+ * the bcrypt minimum: e2e tests register and log in a user in almost every test,
+ * and at cost 12 the hashing dominates the run time. bcrypt.compare() reads the
+ * cost from the stored hash, so hashes of either cost verify correctly.
+ */
+const VAMPIFY_BCRYPT_COST       = 12;
+const VAMPIFY_BCRYPT_COST_TEST  = 4;
+
+
+/**
+ *
  * @param password The word to be hashed.
  * @returns The hashed string.
  */
 export const vampifyHashCreate = async (password: string): Promise<string> =>
 {
-    return await bcrypt.hash(password, 12);
+    // Read NODE_ENV directly (like vampifyIsTestMode in environment.ts) to keep this module free of plugin imports.
+    const cost = process.env.NODE_ENV === "test" ? VAMPIFY_BCRYPT_COST_TEST : VAMPIFY_BCRYPT_COST;
+
+    return await bcrypt.hash(password, cost);
 };
 
 
