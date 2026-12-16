@@ -11,6 +11,9 @@ import { runInTransactionRetry } from '@/core/plugins/database.js';
 const deadlock      = () => Object.assign(new Error('Deadlock found'), { code: 'ER_LOCK_DEADLOCK' });
 const wrappedDeadlock = () => Object.assign(new Error('Failed query'), { cause: { code: 'ER_LOCK_DEADLOCK' } });
 
+const changed       = () => Object.assign(new Error('Record has changed since last read'), { code: 'ER_CHECKREAD' });
+const wrappedChanged  = () => Object.assign(new Error('Failed query'), { cause: { code: 'ER_CHECKREAD' } });
+
 /**
  * A fake db whose transaction() runs the callback with a fake tx,
  * failing the first attempts with the given errors.
@@ -81,6 +84,29 @@ describe('runInTransactionRetry()', () =>
     const { req }       = fakeReq();
 
     assert.strictEqual(await runInTransactionRetry(req, db, async () => 'ok'), 'ok');
+    assert.strictEqual(state.transactions, 2);
+  });
+
+
+  test('retries when a row changed since the snapshot (ER_CHECKREAD), also wrapped', async () =>
+  {
+    const { db, state }     = fakeDb([changed(), wrappedChanged()]);
+    const { req, warnings } = fakeReq();
+
+    assert.strictEqual(await runInTransactionRetry(req, db, async () => 'ok'), 'ok');
+    assert.strictEqual(state.transactions, 3);
+    assert.strictEqual(warnings.length, 2);
+    assert.match(warnings[0].msg, /ER_CHECKREAD/);
+  });
+
+
+  test('rethrows ER_CHECKREAD once maxRetries attempts are used up', async () =>
+  {
+    const last          = changed();
+    const { db, state } = fakeDb([changed(), last]);
+    const { req }       = fakeReq();
+
+    await assert.rejects(runInTransactionRetry(req, db, async () => 'ok', 2), (err) => err === last);
     assert.strictEqual(state.transactions, 2);
   });
 

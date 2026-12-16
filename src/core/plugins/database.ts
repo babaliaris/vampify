@@ -26,8 +26,33 @@ export type VampifyTxInstance<
 >;
 
 /**
+  * The errors after which the same transaction may succeed if it starts again:
+  *   - ER_LOCK_DEADLOCK: it was chosen as the victim of a deadlock.
+  *   - ER_CHECKREAD: "Record has changed since last read" (MariaDB, innodb_snapshot_isolation).
+  *     It tried to lock or write a row that another transaction changed after its snapshot was
+  *     taken. Starting again takes a new snapshot.
+  */
+const RETRYABLE_ERRORS: readonly string[] = ['ER_LOCK_DEADLOCK', 'ER_CHECKREAD'];
+
+
+/**
+  * The code of a retryable error, also when Drizzle wrapped it (err.cause).
+  *
+  * @param err The error.
+  * @returns The code, or undefined when the transaction must not be retried.
+  */
+function retryableCode(err: any): string | undefined
+{
+  return [err?.code, err?.cause?.code].find((code) => RETRYABLE_ERRORS.includes(code));
+}
+
+
+/**
   * This function is decorated to the fastify instance and is being used by the user to wrap
-  * his DB operations inside a transaction and retry loop in case of a DEADLOCK.
+  * his DB operations inside a transaction and retry loop in case of a DEADLOCK, or of a row
+  * that changed since the transaction's snapshot (RETRYABLE_ERRORS).
+  *
+  * The callback may run more than once, so it must not have effects outside the transaction.
   */
 export async function runInTransactionRetry<T, TSchema extends Record<string, unknown> = Record<string, any>>(
   req        : FastifyRequest,
@@ -55,18 +80,18 @@ export async function runInTransactionRetry<T, TSchema extends Record<string, un
       });
     }
 
-    // If an error occurs and that error is a DEADLOCK,
+    // If an error occurs and that error is retryable,
     // re-run the functionality.
     catch (err: any)
     {
-      const isDeadlock = err.code === 'ER_LOCK_DEADLOCK' || err.cause?.code === 'ER_LOCK_DEADLOCK';
+      const code = retryableCode(err);
 
-      // If the error is a DEADLOCK and we have NOT exhausted the retries.
-      if (isDeadlock && attempt < maxRetries - 1)
+      // If the error is retryable and we have NOT exhausted the retries.
+      if (code !== undefined && attempt < maxRetries - 1)
       {
         req.log.warn(
           { error: err, current_try: attempt, max_attempts: maxRetries },
-          "Database transaction DEADLOCK encountered. Retrying..."
+          `Database transaction ${code} encountered. Retrying...`
         );
 
         // Wait x amount of milliseconds and then retry.
